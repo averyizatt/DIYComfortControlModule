@@ -188,7 +188,10 @@ bool sendFrame(const can_protocol::CanFrame& source, uint32_t now) {
   txPending = true; txStart = now; return true;
 }
 // Answers during an update go out at once: not in the 10 ms telemetry slot, and not
-// held back by its retry pause. A lost answer is repeated by the dash asking again.
+// held back by its retry pause. The CAN controller gives each frame one try (one-shot mode),
+// and 0x681 loses the bus to every other module's frame, so an answer that did not leave is
+// sent again here. The last one matters most: after END the gateway restarts, and the dash
+// cannot ask for that answer again.
 void sendUrgent(const can_protocol::CanFrame& source) {
   const uint32_t start = millis();
   while (readRegister(0x30) & 0x08) {
@@ -196,8 +199,16 @@ void sendUrgent(const can_protocol::CanFrame& source) {
   }
   can_frame frame{}; frame.can_id = source.id; frame.can_dlc = source.dlc;
   memcpy(frame.data, source.data, source.dlc);
-  txBackoff = false;
-  if (can.sendMessage(MCP2515::TXB0, &frame) == MCP2515::ERROR_OK) { txPending = true; txStart = millis(); }
+  txBackoff = false; txPending = false;
+  for (uint8_t tries = 0; tries < 5; ++tries) {
+    can.sendMessage(MCP2515::TXB0, &frame);   // Its result is read before the frame has left: the register says
+    const uint32_t sent = millis();
+    uint8_t ctrl;
+    while ((ctrl = readRegister(0x30)) & 0x08) {
+      if (uint32_t(millis() - sent) >= 5) { modifyRegister(0x30, 0x08, 0); break; }
+    }
+    if (!(ctrl & 0x08) && !gateway::txLost(ctrl)) return;
+  }
 }
 void handleUpdate(const can_frame& input, uint32_t now) {
   if (input.can_dlc != 8) return;
@@ -214,7 +225,7 @@ void handleUpdate(const can_frame& input, uint32_t now) {
   if (action == fw::Action::RESTART) {
     Serial.println(frame.data[0] == fw::RESTART ? "[gateway] restart asked for by the dash"
                                                 : "[gateway] firmware received and checked; restarting into it");
-    restartAt = (now + 300) | 1;  // After the answer has left. Never 0, which means "not due".
+    restartAt = (millis() + 300) | 1;  // After the answer has left. Never 0, which means "not due".
   }
 }
 void readSensors(uint32_t now) {
@@ -336,9 +347,15 @@ void setup() {
 }
 void loop() {
   const uint32_t now = millis();
-  if (restartAt && int32_t(now - restartAt) >= 0) ESP.restart();
+  if (restartAt) {
+    if (int32_t(now - restartAt) >= 0) ESP.restart();
+    // Leave the final ACK time to reach the bus; telemetry and LED rendering resume after boot.
+    delay(1);
+    return;
+  }
   if (updater.active()) {
     // Parked and asked for by the dash: nothing but the transfer, a frame every millisecond.
+    tendCan(now);  // Recover a reset CAN controller during an update too.
     if (canReady) receive(now);
     if (updater.expired(now)) Serial.println("[gateway] firmware update abandoned: the dash went quiet");
     return;

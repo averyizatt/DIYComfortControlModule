@@ -68,4 +68,7 @@ inline bool fuelResistance(uint32_t millivolts, float supplyMv, float pullupOhms
 // hold off. (October 2026: every lost arbitration paused the gateway for a second, so
 // the dash saw speed, fuel and buttons go quiet for 1.1 s every few seconds.)
 inline bool txBusError(uint8_t txbCtrl) { return (txbCtrl & 0x10) != 0; }
+// One-shot mode gives a frame one try: it did not leave when that try was aborted (ABTF),
+// lost the bus to another module's frame (MLOA) or hit a bus error (TXERR).
+inline bool txLost(uint8_t txbCtrl) { return (txbCtrl & 0x70) != 0; }
 } // namespace gateway

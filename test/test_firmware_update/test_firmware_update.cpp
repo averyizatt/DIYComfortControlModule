@@ -2,9 +2,11 @@
 // stand-in dash, including lost frames, lost answers and a damaged image.
 #include <cassert>
 #include <cstdio>
+#include <string>
 #include <vector>
 #include <zlib.h>
 #include <can_contract/firmware_update.h>
+#include <can_contract/engine_sensors.h>
 
 namespace fw = can_protocol::firmware;
 using can_protocol::CanFrame;
@@ -367,6 +369,78 @@ static void test_version_2_refuses_what_it_cannot_use() {
   }
 }
 
+// ---- Four modules on one bus: each takes only the commands that name it ----
+static void test_four_targets_share_the_bus_and_only_the_named_one_acts() {
+  Flash flash[4];
+  fw::Receiver<Flash> gateway(fw::TARGET_GATEWAY, 1, flash[0]), taillights(fw::TARGET_TAILLIGHT, 2, flash[1]);
+  fw::Receiver<Flash> meth(fw::TARGET_WATER_METH, 3, flash[2]), sensors(fw::TARGET_ENGINE_SENSORS, 4, flash[3]);
+  fw::Receiver<Flash>* all[] = {&gateway, &taillights, &meth, &sensors};
+  for (uint8_t named = 1; named <= 4; ++named) {
+    const std::vector<uint8_t> image = makeImage(1000 + named);
+    std::vector<CanFrame> frames;
+    frames.push_back(fw::packBegin(named, static_cast<uint32_t>(image.size())));
+    uint16_t block = 0;
+    for (uint32_t at = 0; at < image.size(); at += fw::BLOCK_BYTES, ++block) {
+      const uint32_t length = image.size() - at < fw::BLOCK_BYTES ? image.size() - at : fw::BLOCK_BYTES;
+      uint8_t index = 0;
+      for (uint32_t from = 0; from < length; from += fw::DATA_PER_FRAME, ++index) {
+        const uint32_t left = length - from;
+        frames.push_back(fw::packData(index, &image[at + from], static_cast<uint8_t>(left < fw::DATA_PER_FRAME ? left : fw::DATA_PER_FRAME)));
+      }
+      frames.push_back(fw::packBlockEnd(named, block, fw::crc16(&image[at], length), index));
+    }
+    frames.push_back(fw::packEnd(named, fw::crc32(image.data(), static_cast<uint32_t>(image.size()))));
+    for (const CanFrame& frame : frames) {
+      for (uint8_t i = 0; i < 4; ++i) {
+        CanFrame reply{};
+        fw::Action action = fw::Action::NONE;
+        const bool answered = all[i]->handle(frame, reply, 1000, action);
+        assert(answered == (i + 1 == named && (frame.data[0] & fw::COMMAND_FLAG)));
+        if (answered) assert(reply.data[1] == named && reply.data[3] == fw::STATUS_OK);
+      }
+    }
+    for (uint8_t i = 0; i < 4; ++i) assert(flash[i].finished == (i < named));
+    assert(flash[named - 1].image == image);
+  }
+}
+
+// ---- The engine sensor module (engine_sensors.h) ----
+static void test_engine_sensors_keep_to_their_own_ids_and_image() {
+  namespace es = can_protocol::engine_sensors;
+  // Nothing it sends lands on an ID of the water/meth controller (0x300-0x312) or the dash, and no two on the same.
+  std::vector<uint16_t> used;
+  for (uint16_t id = 0; id < 0x800; ++id) {
+    const uint16_t out = es::outputId(id);
+    if (!out) continue;
+    assert((out >= 0x313 && out <= 0x31B && out != es::COMMAND) || out == fw::ID_REPLY);
+    for (uint16_t other : used) assert(other != out);
+    used.push_back(out);
+  }
+  assert(used.size() == 9);
+  assert(es::outputId(can_protocol::ID_ENGINE_METH_STATE) == 0 && es::outputId(can_protocol::ID_METH_TUNE) == 0);
+  // Knock commands only: never the pump's.
+  for (int op = 0; op < 256; ++op) assert(es::knockCommand(static_cast<uint8_t>(op)) == (op >= 0x40 && op <= 0x4D));
+  const uint8_t knock[] = {0x40}, meth[] = {0x01};
+  assert(es::knockSettingsRequest(1, knock) && !es::knockSettingsRequest(1, meth) && !es::knockSettingsRequest(0, knock));
+  // The image mark is found wherever the pieces are cut, also right after a false start, and only whole.
+  const std::string mark = es::IMAGE_MARK;
+  for (const std::string& before : {std::string("xx"), std::string("ENGIN"), std::string("ENGINE-SENSORS-DEVKITC1-")}) {
+    const std::string image = before + mark + "yy";
+    for (size_t cut = 0; cut <= image.size(); ++cut) {
+      es::MarkFinder finder;
+      finder.feed(reinterpret_cast<const uint8_t*>(image.data()), static_cast<uint32_t>(cut));
+      finder.feed(reinterpret_cast<const uint8_t*>(image.data()) + cut, static_cast<uint32_t>(image.size() - cut));
+      assert(finder.found());
+      finder.reset();
+      assert(!finder.found());
+    }
+  }
+  es::MarkFinder finder;
+  const std::string wrong = "WMPCB-REVD-FROGDASH-IMAGE-1 " + mark.substr(0, mark.size() - 1);
+  finder.feed(reinterpret_cast<const uint8_t*>(wrong.data()), static_cast<uint32_t>(wrong.size()));
+  assert(!finder.found());
+}
+
 int main() {
   test_checksums_match_the_published_ones();
   test_a_whole_image_arrives_through_lost_frames_and_lost_answers();
@@ -378,5 +452,7 @@ int main() {
   test_version_2_compressed_blocks_and_only_the_missing_frames_again();
   test_version_2_without_compression_and_a_damaged_frame();
   test_version_2_refuses_what_it_cannot_use();
+  test_four_targets_share_the_bus_and_only_the_named_one_acts();
+  test_engine_sensors_keep_to_their_own_ids_and_image();
   std::puts("Firmware update receiver tests passed");
 }

@@ -138,5 +138,8 @@ int main() {
   // Losing arbitration (ABTF + MLOA) is ordinary; only a bus error (TXERR) holds sending off.
   assert(!gateway::txBusError(0x00) && !gateway::txBusError(0x60) && !gateway::txBusError(0x40) && !gateway::txBusError(0x20));
   assert(gateway::txBusError(0x10) && gateway::txBusError(0x70) && gateway::txBusError(0x50));
+  // An update's answer is sent again unless its one try got through: aborted, lost arbitration, bus error.
+  assert(gateway::txLost(0x40) && gateway::txLost(0x20) && gateway::txLost(0x10));
+  assert(!gateway::txLost(0x00) && !gateway::txLost(0x03));   // Sent (the priority bits do not count)
   puts("PASS: gateway calibration, divider conversion, debounce/rollover, CAN wire validation and TX outcomes");
 }
